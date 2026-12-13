@@ -336,8 +336,7 @@ export async function runVerification(input: VerificationInput): Promise<Verific
   }
 
   const resultOf = (): VerifyResult => {
-    const results = run?.outcome === 'executed' ? run.obligations : [];
-    const counted = results.filter((result) => result.outcome !== 'known_failing');
+    const counted = run?.outcome === 'executed' ? run.obligations : [];
     const passed = counted.filter((result) => result.outcome === 'passed').length;
     const failed = counted.filter((result) => result.outcome === 'failed').length;
     const result = checkedResult({
@@ -439,6 +438,9 @@ export async function runVerification(input: VerificationInput): Promise<Verific
   try {
     run = await executePlan({
       ...execution,
+      ...(execution.knownFailing
+        ? { knownFailing: { ...execution.knownFailing, inventory: input.inventory } }
+        : {}),
       admission,
       obligations: execution.obligations.filter((entry) => admitted.has(entry.step.id)),
     });

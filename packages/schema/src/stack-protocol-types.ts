@@ -20,6 +20,7 @@ export interface StackInputs {
     readonly step: StepBody;
     /** Repository-relative path of the runner's report. */
     readonly report: string;
+    readonly reportDigest?: string;
     readonly exit: number | null;
   };
 }
@@ -50,7 +51,14 @@ export interface StepReport {
   readonly path: string;
   readonly stdout: boolean;
 }
+export interface CaseDetail {
+  readonly id: string;
+  /** Null only in a listing. */
+  readonly outcome: 'passed' | 'failed' | 'skipped' | null;
+}
 export interface InventoryFile {
+  /** Required in v2. Null on every file of a step when its cases cannot be distinguished. */
+  readonly detail?: readonly CaseDetail[] | null;
   readonly path: string;
   readonly testKind: string;
   readonly cases: number;
@@ -65,6 +73,8 @@ export type StepInventory =
   | { readonly step: string; readonly outcome: 'not_listable' | 'failed'; readonly files: null };
 export interface EvidenceFile extends InventoryFile {
   readonly failed: number;
+  /** V2 only. Checked failures or skips beyond this member's executable listing. */
+  readonly unlistedNonPassing?: number;
 }
 /**
  * What a runner's report shows for one finished step. Its `files` are the step's case inventory
@@ -72,6 +82,7 @@ export interface EvidenceFile extends InventoryFile {
  * whose runner cannot list its cases (REQ-VERIFY-016).
  */
 export interface RunnerEvidence {
+  readonly reportDigest?: string;
   readonly cases: CaseCounts;
   readonly files: readonly EvidenceFile[];
   /** SHA-256 of the capture environment, or `null` when nothing was captured. */
@@ -111,7 +122,7 @@ export interface StackOutputs {
 export type StackRequest = {
   readonly [K in StackOperation]: {
     readonly protocol: 'temrax-stack';
-    readonly version: 1;
+    readonly version: 1 | 2;
     readonly operation: K;
     readonly tree: string;
     readonly input: StackInputs[K];

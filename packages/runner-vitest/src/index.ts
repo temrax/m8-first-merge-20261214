@@ -13,6 +13,7 @@
 // Vitest tests.
 import { globSync, readdirSync } from 'node:fs';
 import { join, relative, sep } from 'node:path';
+import { caseIdentity, type CaseDetail } from '@temrax/core/evidence';
 import type {
   InventoryFile,
   Qualification,
@@ -91,8 +92,9 @@ export interface VitestRunner extends RunnerPlugin {
   outputs(report: string): readonly string[];
   readonly reportsOnStdout: boolean;
   listing(obligation: RunnerObligation, report: string): Listing | null;
-  inventory(report: Uint8Array, step: StepBody): readonly InventoryFile[];
+  inventory(report: Uint8Array, step: StepBody, exact?: boolean): readonly InventoryFile[];
   read(input: {
+    readonly exact?: boolean;
     readonly report: Uint8Array;
     readonly outputs: readonly Uint8Array[];
     readonly listing: Uint8Array | null;
@@ -199,16 +201,21 @@ const add = (counts: Map<string, number>, key: string) =>
   counts.set(key, (counts.get(key) ?? 0) + 1);
 
 interface Listed {
+  readonly identities: ReadonlyMap<string, string> | null;
+  readonly byFile: ReadonlyMap<string, CaseDetail[]>;
   readonly cases: ReadonlyMap<string, number>;
   readonly files: ReadonlyMap<string, number>;
 }
 
 /** Vitest's `list --json` answer: an array of `{ name, file, projectName? }`, none empty. */
-function readListing(bytes: Uint8Array, root: string): Listed {
+function readListing(bytes: Uint8Array, root: string, exact = false): Listed {
   const document = parse(bytes, 'unreadable_listing');
   if (!Array.isArray(document)) throw new VitestReportRefusal('unreadable_listing');
   const cases = new Map<string, number>();
   const files = new Map<string, number>();
+  let available = exact;
+  const identities = new Map<string, string>();
+  const byFile = new Map<string, CaseDetail[]>();
   for (const entry of document) {
     if (
       !isRecord(entry) ||
@@ -219,11 +226,21 @@ function readListing(bytes: Uint8Array, root: string): Listed {
     )
       throw new VitestReportRefusal('unreadable_listing');
     const file = fileOf(root, entry['file']);
-    add(cases, identity(file, entry['name']));
+    const key = identity(file, entry['name']);
+    if (exact) {
+      // JUnit has no project discriminator. A repeated title cannot be assigned to either project.
+      if (!entry['name'].trim() || identities.has(key)) available = false;
+      const id = caseIdentity('vitest', [entry['projectName'] ?? '', entry['name']]);
+      identities.set(key, id);
+      const rows = byFile.get(file) ?? [];
+      rows.push({ id, outcome: null });
+      byFile.set(file, rows);
+    }
+    add(cases, key);
     add(files, file);
   }
   if (cases.size === 0) throw new VitestReportRefusal('empty_listing');
-  return { cases, files };
+  return { cases, files, identities: available ? identities : null, byFile };
 }
 
 /** How a case ended, in the classes the JUnit report and the JSON results share. */
@@ -294,6 +311,7 @@ interface FileTally {
  * must be 1 exactly when a case failed; a run without a case is no result.
  */
 export function readVitestEvidence(input: {
+  readonly exact?: boolean;
   readonly report: Uint8Array;
   readonly results: Uint8Array;
   readonly listing: Uint8Array | null;
@@ -305,7 +323,9 @@ export function readVitestEvidence(input: {
 }): RunnerEvidence {
   if (input.listing === null) throw new VitestReportRefusal('missing_listing');
   const inRoot = (path: string) => (input.folder === undefined ? path : `${input.folder}/${path}`);
-  const listed = readListing(input.listing, input.root);
+  const listed = readListing(input.listing, input.root, input.exact);
+  const details = new Map<string, CaseDetail[]>();
+  let complete = listed.identities !== null;
   const members = new Set(input.step.members);
   for (const file of listed.files.keys())
     if (!members.has(file)) throw new VitestReportRefusal('foreign_file');
@@ -340,6 +360,15 @@ export function readVitestEvidence(input: {
     if (ending === 'failed') tally.failed += 1;
     if (ending === 'skipped') tally.skipped += 1;
     if (ending === 'passed') add(passed, key);
+    if (complete) {
+      const id = listed.identities?.get(key);
+      if (!id || reported.get(key) !== 1) complete = false;
+      else {
+        const rows = details.get(file) ?? [];
+        rows.push({ id, outcome: ending });
+        details.set(file, rows);
+      }
+    }
     add(outcomes, ended(key, ending));
     tallies.set(file, tally);
   }
@@ -354,18 +383,26 @@ export function readVitestEvidence(input: {
   for (const key of new Set([...results.keys(), ...outcomes.keys()])) {
     const inResults = results.get(key) ?? 0;
     const inReport = outcomes.get(key) ?? 0;
-    const failing = (JSON.parse(key) as [string, Ending])[1] === 'failed';
-    if (failing ? inResults > inReport : inResults !== inReport)
+    const [title, ending] = JSON.parse(key) as [string, Ending];
+    const mayBeFileFailure = ending === 'failed' && (!input.exact || !listed.cases.has(title));
+    if (mayBeFileFailure ? inResults > inReport : inResults !== inReport)
       throw new VitestReportRefusal('results_mismatch');
   }
   const files = [...tallies]
     .sort(([left], [right]) => (left < right ? -1 : 1))
-    .map(([path, tally]) => ({
-      path,
-      testKind: vitestTestKind,
-      cases: tally.cases,
-      failed: tally.failed,
-    }));
+    .map(([path, tally]) => {
+      // Every listed occurrence was reported and every pass was listed. Only failures
+      // or skips can account for this difference, even when titles repeat.
+      const extra = tally.cases - (listed.files.get(path) ?? 0);
+      return {
+        path,
+        testKind: vitestTestKind,
+        cases: tally.cases,
+        failed: tally.failed,
+        ...(input.exact ? { detail: complete ? details.get(path)! : null } : {}),
+        ...(input.exact && extra > 0 ? { unlistedNonPassing: extra } : {}),
+      };
+    });
   const total = files.reduce((sum, file) => sum + file.cases, 0);
   const failed = files.reduce((sum, file) => sum + file.failed, 0);
   const skipped = [...tallies.values()].reduce((sum, tally) => sum + tally.skipped, 0);
@@ -556,14 +593,19 @@ export function vitestRunner(options: VitestRunnerOptions): VitestRunner {
       const suite = requiredSuite(obligation.folder);
       return vitestListing(suite.launcher, report, obligation.folder ?? '.');
     },
-    inventory(report, step) {
-      const listed = readListing(report, root);
+    inventory(report, step, exact) {
+      const listed = readListing(report, root, exact);
       const members = new Set(step.members);
       for (const file of listed.files.keys())
         if (!members.has(file)) throw new VitestReportRefusal('foreign_file');
       return [...listed.files]
         .sort(([left], [right]) => (left < right ? -1 : 1))
-        .map(([path, cases]) => ({ path, testKind: vitestTestKind, cases }));
+        .map(([path, cases]) => ({
+          path,
+          testKind: vitestTestKind,
+          cases,
+          ...(exact ? { detail: listed.identities ? listed.byFile.get(path)! : null } : {}),
+        }));
     },
     qualify(step): Qualification {
       // Vitest captures no image: an image obligation is never this runner's.

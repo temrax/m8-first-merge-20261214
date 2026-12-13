@@ -1,16 +1,21 @@
 // An aggregate run end to end (REQ-VERIFY-014): started on the owner's assignment, one verification
 // of the whole window from the marker to the candidate, and the marker moved only by a green run
 // that ran every group. Fixtures are invented.
+import { configuration, approvedCases, exactInventory } from './support/failures.ts';
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import type { StackAdapter, StackResult } from '@temrax/core/evidence';
 import {
   aggregateStatus,
+  basisRun,
+  readGreenPointer,
+  proposeFailures,
   finishAggregate,
   gitMarkerStore,
   readMarker,
   startAggregate,
 } from '../src/index.ts';
+import { recorded } from './support/verification-cases.ts';
 import { decisions } from './support/approved.ts';
 import { inventoryAnswer, passing, verificationWorld } from './support/verification.ts';
 import { buildStep, testStep, toyGroups } from './support/world.ts';
@@ -90,8 +95,14 @@ function planningAdapter(
 const holder = { pid: 4343, created: '1' + '0'.repeat(17) };
 const host = '3'.repeat(64);
 
-async function aggregateWorld(context: Parameters<typeof verificationWorld>[0]) {
-  const world = await verificationWorld(context);
+async function aggregateWorld(
+  context: Parameters<typeof verificationWorld>[0],
+  mode?: 'required' | 'observing',
+) {
+  const world = await verificationWorld(
+    context,
+    mode ? { configuration, verify: { effectLevel: mode } } : {},
+  );
   const { toy, base, head } = world.world;
   const repository = { repository: toy.repository, git: toy.git };
   const markers = gitMarkerStore({ ...repository, ref: 'refs/temrax/marker' });
@@ -109,8 +120,8 @@ async function aggregateWorld(context: Parameters<typeof verificationWorld>[0]) 
 }
 
 test('a green run over the whole window moves the marker to its candidate', async (t) => {
-  const { world, repository, markers, start, base, head } = await aggregateWorld(t);
-  const answer = inventoryAnswer(world.world.plan);
+  const { world, repository, markers, start, base, head } = await aggregateWorld(t, 'observing');
+  const answer = exactInventory(world);
   const approval = await world.approveCounted(answer);
   const run = 'a1'.repeat(16);
   const started = await start(run);
@@ -118,7 +129,23 @@ test('a green run over the whole window moves the marker to its candidate', asyn
   if (started.outcome !== 'started') return;
   assert.equal(started.token.since, base);
   // The plan of the window: base = the marker's start, head = the candidate.
-  const verification = await world.verify(answer, approval.digest, passing(), undefined, run);
+  const beta = world.stepOf('beta');
+  const stale = { step: beta.id, member: beta.members[0]!, case: 'd'.repeat(64) };
+  const verification = await world.verify(answer, approval.digest, passing(), undefined, run, {
+    records: {
+      basePlan: world.world.plan,
+      contract: world.world.contract,
+      approvals: world.world.store,
+    },
+    knownFailing: { ...approvedCases(world, beta, { failures: [stale] }), aggregate: true },
+  });
+  assert.equal(verification.execution?.outcome, 'executed');
+  assert.deepEqual(verification.execution.observations, [
+    { ...stale, observation: 'unmatched_case' },
+  ]);
+  const proposal = proposeFailures(started.token, verification);
+  assert.equal(proposal?.base, head);
+  assert.deepEqual(proposal?.failures, []);
   assert.equal(verification.result.verdict, 'passed');
   const end = await finishAggregate({
     markers,
@@ -204,10 +231,22 @@ test('a green run whose plan misses part of the breadth of the whole tree leaves
   }
 });
 
-test('a green run that left a known-failing obligation out leaves the marker', async (t) => {
-  const { world, markers, start } = await aggregateWorld(t);
-  const answer = inventoryAnswer(world.world.plan);
-  const { scaffold } = await world.approveCounted(answer);
+test('an omission covers no obligation and leaves no green pointer in the journal', async (t) => {
+  const { world, markers, start } = await aggregateWorld(t, 'required');
+  const inventory = exactInventory(world);
+  assert.equal(inventory.outcome, 'answered');
+  const beta = world.stepOf('beta');
+  const answer = {
+    outcome: 'answered' as const,
+    output: {
+      steps: inventory.output.steps.map((entry) =>
+        entry.step === beta.id
+          ? entry
+          : { step: entry.step, outcome: 'not_listable' as const, files: null },
+      ),
+    },
+  };
+  const { scaffold, scaffoldDigest, digest } = await world.approveCounted(answer);
   // Every group runs, the beta group only for breadth: nothing protects a known-failing step there.
   const broadly = await world.world.approve(
     {
@@ -224,18 +263,41 @@ test('a green run that left a known-failing obligation out leaves the marker', a
   assert.equal(started.outcome, 'started');
   if (started.outcome !== 'started') return;
   // The beta step is on the known-failing list and nothing protects it: it is not run.
-  const beta = world.stepOf('beta');
   const records = {
     basePlan: world.world.plan,
     contract: world.world.contract,
     approvals: world.world.store,
   };
   const verification = await world.verify(answer, broadly, passing(), undefined, run, {
-    knownFailing: [beta.id],
+    knownFailing: approvedCases(world, beta),
     records,
   });
-  assert.equal(verification.result.verdict, 'passed');
-  assert.ok(verification.green !== null);
+  const result = await recorded(world, verification);
+  assert.deepEqual(
+    [result.verdict, result.reason, result.gateValid, verification.blocks],
+    ['blocked', 'uncovered', false, true],
+  );
+  assert.deepEqual(result.counts, {
+    obligations: 3,
+    fresh: 2,
+    reused: 0,
+    passed: 2,
+    failed: 0,
+    blocked: 1,
+    cases: 3,
+  });
+  assert.equal(verification.green, null);
+  assert.equal(readGreenPointer(world.journalRoot, run), null);
+  assert.equal(
+    await basisRun(world.journalRoot, world.store, world.world.store, scaffoldDigest),
+    null,
+  );
+  assert.equal(verification.execution?.outcome, 'executed');
+  assert.deepEqual(
+    verification.execution.obligations.find((row) => row.step === beta.id),
+    { step: beta.id, outcome: 'known_failing' },
+  );
+  assert.deepEqual(verification.execution.observations, []);
   assert.ok(!world.witnessed.some((call) => call.member === 'beta'), 'beta never ran');
   const end = await finishAggregate({
     markers,
@@ -247,6 +309,19 @@ test('a green run that left a known-failing obligation out leaves the marker', a
     token: started.token,
     green: verification.green,
   });
-  assert.deepEqual(end, { outcome: 'kept', reason: 'green_unbound' });
+  assert.deepEqual(end, { outcome: 'kept', reason: 'not_green' });
+  // The affected twin reads the same journal for its unlistable step and covers all three.
+  const later = 'e5'.repeat(16);
+  const full = await world.verify(answer, digest, passing(), undefined, later, {
+    knownFailing: approvedCases(world, beta),
+    records,
+  });
+  assert.deepEqual(
+    [full.result.verdict, full.result.gateValid, full.result.counts.fresh],
+    ['passed', true, 3],
+  );
+  assert.ok(full.green);
+  assert.equal(readGreenPointer(world.journalRoot, later), full.green);
+  assert.ok(await basisRun(world.journalRoot, world.store, world.world.store, scaffoldDigest));
   assert.equal((await readMarker(markers)).marker!.lastGreen, null);
 });

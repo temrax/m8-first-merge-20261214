@@ -98,7 +98,12 @@ test('a file whose process fails after passing cases fails the step', (t) => {
     failed: 1,
     skipped: 0,
   });
-  const broken = readNodeEvidence(run(root, ['broken.test.mjs']));
+  const report = run(root, ['broken.test.mjs']);
+  const unnamed = readNodeEvidence({ ...report, exact: true });
+  assert.equal(unnamed.outcome, 'read');
+  assert.deepEqual(unnamed.cases, { total: 1, passed: 0, failed: 1, skipped: 0 });
+  assert.equal(unnamed.files[0]!.detail, null);
+  const broken = readNodeEvidence(report);
   assert.equal(broken.outcome === 'read' && broken.files[0]!.fileFailed, true);
 });
 

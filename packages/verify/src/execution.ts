@@ -25,13 +25,20 @@ import {
   type RunnerEvidence,
   type StackAdapter,
 } from '@temrax/core/evidence';
+import { caseReportRefusal } from './case-comparison.ts';
+import { caseDiagnostics } from './case-observations.ts';
+import {
+  prepareFailureCheck,
+  type CasePlan,
+  type FailureCheck,
+  type ListRefusal,
+} from './known-failing.ts';
 import type { StepReport } from '@temrax/schema/stack-protocol';
 import type {
   BasePlan,
   CaseCounts,
   ContractHead,
   Dispatch,
-  PlanApproval,
   PlanBinding,
   StepBody,
   StepRecord,
@@ -139,8 +146,8 @@ export interface ExecutionInput {
    * originals to that earlier run. Absent, or without a covering grant, every obligation runs fresh.
    */
   readonly reuse?: { readonly grant: ReuseGrant | null; readonly resume: string | null };
-  /** Identities of the known-failing steps, from the trusted store the aggregate run refreshes. */
-  readonly knownFailing?: readonly string[];
+  /** Request exact runner results for list use or an aggregate refresh. */
+  readonly knownFailing?: FailureCheck;
   /** The clock; the system clock by default. */
   readonly now?: () => Date;
 }
@@ -153,6 +160,7 @@ export type BlockReason =
   | 'tool_unresolved'
   | 'output_unsafe'
   | 'no_results'
+  | 'unmatched_case'
   | 'interrupted'
   | 'slot_refused'
   | 'tree_changed'
@@ -188,6 +196,7 @@ export type ObligationResult =
   | {
       readonly step: string;
       readonly outcome: 'failed';
+      readonly reason?: 'unmatched_case';
       readonly attempts: readonly Attempt[];
       readonly cases: CaseCounts | null;
       readonly evidence: RunnerEvidence | null;
@@ -216,7 +225,12 @@ export type RunVerdict =
   | {
       readonly verdict: 'blocked';
       readonly reason:
-        'runner_unqualified' | 'window_missing' | 'no_results' | 'interrupted' | 'stale_plan';
+        | 'runner_unqualified'
+        | 'window_missing'
+        | 'no_results'
+        | 'interrupted'
+        | 'stale_plan'
+        | 'uncovered';
     };
 /** A slot hold whose release was refused: its job directory stays, with the refusal's cause. */
 export interface ReleaseFailure {
@@ -232,6 +246,9 @@ export type ExecutionRun =
       /** The journal file of this run. */
       readonly journal: string;
       readonly obligations: readonly ObligationResult[];
+      readonly exactAggregate?: boolean;
+      readonly detailUnavailable?: readonly string[];
+      readonly observations?: ReturnType<typeof caseDiagnostics>['observations'];
       /** Slot holds left with an unconfirmed end or a refused release: they stay locked. */
       readonly locked: readonly string[];
       /** Releases the slot API refused; any makes the run `blocked` (`interrupted`). */
@@ -241,6 +258,7 @@ export type ExecutionRun =
   | {
       readonly outcome: 'refused';
       readonly reason:
+        | ListRefusal
         | 'unbound_obligations'
         | 'unbound_records'
         | 'profile_mismatch'
@@ -548,6 +566,7 @@ const blockedReasons: Readonly<
   output_unsafe: 'runner_unqualified',
   window_required: 'window_missing',
   no_results: 'no_results',
+  unmatched_case: 'no_results',
   interrupted: 'interrupted',
   slot_refused: 'interrupted',
   tree_changed: 'stale_plan',
@@ -564,6 +583,9 @@ function verdictOf(results: readonly ObligationResult[], released: boolean): Run
   // A run that stopped early, or whose hold could not be given back, is interrupted.
   if (!released || results.some((result) => result.outcome === 'not_run'))
     return { verdict: 'blocked', reason: 'interrupted' };
+  // An approved omission has no receipt and cannot cover an admitted obligation.
+  if (results.some((result) => result.outcome === 'known_failing'))
+    return { verdict: 'blocked', reason: 'uncovered' };
   // Never green without cases: at least one passed case among the obligations (claim 18).
   const cases = results.reduce(
     (sum, result) => sum + (result.outcome === 'passed' ? (result.cases?.passed ?? 0) : 0),
@@ -608,7 +630,7 @@ export async function executePlan(input: ExecutionInput): Promise<ExecutionRun> 
     return { outcome: 'refused', reason: 'profile_mismatch' };
   // Reuse and known-failing steps need the plan's records, exactly those the binding names.
   const records = input.records ?? null;
-  let approval: PlanApproval | null = null;
+  let casePlan: CasePlan | null = null;
   if (input.reuse !== undefined || input.knownFailing !== undefined) {
     if (
       records === null ||
@@ -616,10 +638,22 @@ export async function executePlan(input: ExecutionInput): Promise<ExecutionRun> 
       recordDigest(records.contract) !== binding.contract
     )
       return { outcome: 'refused', reason: 'unbound_records' };
-    approval = await readApproval(records.approvals, admission.approval).catch(() => null);
+    const approval = await readApproval(records.approvals, admission.approval).catch(() => null);
     if (approval === null) return { outcome: 'refused', reason: 'unbound_records' };
+    if (input.knownFailing) {
+      const prepared = await prepareFailureCheck(
+        input.knownFailing,
+        checkout,
+        admission,
+        records,
+        approval,
+      );
+      if (typeof prepared === 'string') return { outcome: 'refused', reason: prepared };
+      casePlan = prepared;
+    }
   }
   const context: RunContext = {
+    casePlan,
     input,
     binding,
     journal: null,
@@ -637,7 +671,6 @@ export async function executePlan(input: ExecutionInput): Promise<ExecutionRun> 
     releases: [],
     stop: false,
     records,
-    approval,
     reuseState: 'not_requested',
     index: [],
     runDispatches: [],
@@ -653,7 +686,7 @@ export async function executePlan(input: ExecutionInput): Promise<ExecutionRun> 
 
   context.tracked = await trackedEntries(checkout, binding.head);
   // Reuse only under a covering tier-3 grant (REQ-STACK-003) and a journal folder read exactly.
-  if (input.reuse !== undefined && records !== null) {
+  if (casePlan === null && input.reuse !== undefined && records !== null) {
     if (!grantCovers(input.reuse.grant, records.basePlan)) context.reuseState = 'tier_unqualified';
     else {
       const index = await indexJournals(input.journal, input.run, input.store, records.approvals);
@@ -691,6 +724,9 @@ export async function executePlan(input: ExecutionInput): Promise<ExecutionRun> 
     run: input.run,
     journal: context.journal.file,
     obligations: results,
+    ...(casePlan
+      ? { exactAggregate: casePlan.aggregate, ...caseDiagnostics(casePlan.comparison, results) }
+      : {}),
     locked: context.locked,
     releases: context.releases,
     reuse: { state: context.reuseState, fresh: context.fresh },
@@ -699,6 +735,7 @@ export async function executePlan(input: ExecutionInput): Promise<ExecutionRun> 
 }
 
 interface RunContext {
+  readonly casePlan: CasePlan | null;
   readonly input: ExecutionInput;
   readonly binding: PlanBinding;
   journal: JournalWriter | null;
@@ -717,7 +754,6 @@ interface RunContext {
   readonly releases: ReleaseFailure[];
   stop: boolean;
   readonly records: ExecutionInput['records'] | null;
-  readonly approval: PlanApproval | null;
   reuseState: ReuseSummary['state'];
   index: readonly IndexedDispatch[];
   /** The fresh dispatches of this run so far, for the overlap rule of reuse. */
@@ -874,8 +910,7 @@ async function runObligation(
   if (tool === undefined) return blocked('tool_unresolved');
   if (step.class === 'test' && report === null) return blocked('no_results');
   // A known-failing step runs before merge only when something protects it (REQ-VERIFY-012).
-  if (context.input.knownFailing?.includes(step.id) && !isProtected(context, step))
-    return { step: step.id, outcome: 'known_failing' };
+  if (context.casePlan?.omit.has(step.id)) return { step: step.id, outcome: 'known_failing' };
   // Under a covering grant every decision reads the journals again: one unreadable at the start
   // names its reason for each obligation, and one completed since may serve.
   const attempts: Attempt[] = [];
@@ -922,11 +957,12 @@ async function reuseOrDispatch(
         };
       case 'red':
         // A failing test may run once more; a risk- or criterion-bound failure blocks at once.
-        if (attempt === 1 && mayRetry(step)) continue;
+        if (context.casePlan === null && attempt === 1 && mayRetry(step)) continue;
         context.stop = true;
         return {
           step: step.id,
           outcome: 'failed',
+          ...(done.refusal ? { reason: done.refusal } : {}),
           attempts,
           cases: done.cases,
           evidence: done.evidence,
@@ -942,6 +978,7 @@ async function reuseOrDispatch(
 type Dispatched =
   | {
       readonly kind: 'passed' | 'red';
+      readonly refusal?: 'unmatched_case' | null;
       readonly attempt: Attempt;
       readonly cases: CaseCounts | null;
       readonly evidence: RunnerEvidence | null;
@@ -1145,12 +1182,19 @@ async function dispatchOnce(
   const reportDigest = reportData === null ? null : await store(context, reportData);
   let evidence: RunnerEvidence | null = null;
   if (step.class === 'test' && report !== null && reportDigest !== null) {
-    const answer = await input.adapter.evidence(step, report.path, exit);
+    const answer = await input.adapter.evidence(
+      step,
+      report.path,
+      exit,
+      context.casePlan ? reportDigest : undefined,
+    );
     if (answer.outcome === 'answered' && answer.output.step === step.id) {
       const { step: _step, ...rest } = answer.output;
       evidence = rest;
     }
   }
+  const refusal = caseReportRefusal(context.casePlan?.comparison, step, reportDigest, evidence);
+  if (refusal) evidence = null;
   const cases = step.class === 'test' ? (evidence?.cases ?? null) : null;
   const outputs =
     step.outputs.length === 0
@@ -1196,10 +1240,11 @@ async function dispatchOnce(
   // A command that changed the bound tree leaves nothing to trust after it.
   if (tree !== 'intact')
     return { kind: 'blocked', attempt: done, reason: 'tree_changed', stop: true };
+  if (refusal && exit === 0) return { kind: 'blocked', attempt: done, reason: refusal, stop: true };
   if (passed) return { kind: 'passed', attempt: done, cases, evidence };
   // Red evidence: the command failed or its report names failed cases.
   if (exit !== 0 || (cases !== null && cases.failed > 0))
-    return { kind: 'red', attempt: done, cases, evidence };
+    return { kind: 'red', attempt: done, cases, evidence, refusal };
   return { kind: 'blocked', attempt: done, reason: 'no_results', stop: false };
 }
 
@@ -1223,41 +1268,6 @@ function inputsDigest(
     .filter((entry) => entry.mode !== '040000' && scopeCovers(step.inputs, entry.path))
     .map((entry) => [entry.path, entry.mode, entry.object]);
   return sha256(canonicalJson({ tree, inputs: step.inputs, entries, ignored }));
-}
-
-// Approval reasons that protect a known-failing step: a consumer of the change (`affected`), a
-// risk class, a criterion or a changed test. `fixed` and `broad` do not.
-const protectingReasons: ReadonlySet<string> = new Set([
-  'affected',
-  'risk',
-  'criterion',
-  'changed_test',
-]);
-
-/**
- * Whether a known-failing step is protected (REQ-VERIFY-012): it is bound to a criterion or a risk
- * class the contract names, a member is a criterion test of the contract or a changed path of the
- * plan, or a group holding it runs for a consumer, risk, criterion or changed-test reason.
- */
-function isProtected(context: RunContext, step: StepBody): boolean {
-  const records = context.records!;
-  const { contract, basePlan } = records;
-  if (step.criteria.length > 0) return true;
-  if (step.risks.some((risk) => contract.risks.includes(risk))) return true;
-  if (
-    step.members.some((member) => contract.criteria.some((entry) => entry.tests.includes(member)))
-  )
-    return true;
-  if (step.members.some((member) => basePlan.changed.includes(member))) return true;
-  const groups = new Set(
-    basePlan.groups.filter((group) => group.steps.includes(step.id)).map((group) => group.group),
-  );
-  return context.approval!.decisions.some(
-    (decision) =>
-      groups.has(decision.group) &&
-      decision.decision === 'run' &&
-      protectingReasons.has(decision.reason),
-  );
 }
 
 /**
