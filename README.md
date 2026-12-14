@@ -8,6 +8,8 @@ Temrax is an open-source project in the category **Verifiable Agentic Delivery**
 
 Temrax is still before 1.0. The [acceptance standard](docs/architecture/adr/0015-test-bench.md) for the [tested cases](docs/requirements/claims.md) is **mechanics proven, effect not yet measured**. The effect on delivery quality, time and cost remains an open question.
 
+For a new repository, follow the [first merge guide](docs/first-merge.md) to check the queue and the audit.
+
 ## Installation
 
 [Release 0.4.0][release] ships five commands. Use `route` to request a review, `doctor` to check the host, `observe` to report on deliveries, `slot` to share execution capacity and `verify` to plan and run checks. The [published CLI][cli] refuses the separate `review` and `gate` commands.
