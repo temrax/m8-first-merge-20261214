@@ -135,6 +135,34 @@ export function queueGateStage(configuration: string): QueueGateStage {
   } catch {
     throw new Error(`${CONFIG_FILE} is no JSON read exactly`);
   }
+  return stageOf(document, 'queue-gate');
+}
+
+/** CI can leave Linux to V only while the protected base requires both controls.
+ * A bounded repair does not start the tool, so CI must still test it. */
+export function queueRunsLinux(configuration: string, paths: readonly string[]): boolean {
+  const base = parseExactJson(configuration);
+  if (stageOf(base, 'queue-gate') !== 'required' || stageOf(base, 'verify') !== 'required')
+    return false;
+
+  // A repair may replace the classifier itself. The base wrapper can skip V
+  // even when its replacement would refuse the repair. Keep CI for the whole
+  // wrapper folder so a newly named module cannot leave Linux untested.
+  const possibleRepair =
+    isRecord(base) &&
+    isRecord(base.operation) &&
+    base.operation.mode === 'single-user' &&
+    paths.length > 0 &&
+    paths.every(
+      (path) =>
+        path === 'temrax.pin.json' ||
+        path === REQUIRED_WORKFLOW ||
+        path.startsWith('scripts/queue-gate/'),
+    );
+  return !possibleRepair;
+}
+
+function stageOf(document: unknown, component: 'queue-gate' | 'verify'): QueueGateStage {
   if (!isRecord(document)) throw new Error(`${CONFIG_FILE} is no JSON object`);
   const delivery = document.delivery;
   if (delivery === undefined) return 'observing';
@@ -142,10 +170,10 @@ export function queueGateStage(configuration: string): QueueGateStage {
   if (stages === undefined) return 'observing';
   if (!Array.isArray(stages) || !stages.every(isRecord))
     throw new Error(`the stage plan of ${CONFIG_FILE} is unreadable`);
-  const record = stages.filter((entry) => entry.component === 'queue-gate').at(-1);
+  const record = stages.filter((entry) => entry.component === component).at(-1);
   if (record === undefined) return 'observing';
   if (record.stage !== 'observing' && record.stage !== 'required')
-    throw new Error(`the queue-gate record of ${CONFIG_FILE} names no known stage`);
+    throw new Error(`the ${component} record of ${CONFIG_FILE} names no known stage`);
   return record.stage;
 }
 
